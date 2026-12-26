@@ -1,0 +1,59 @@
+name: Verify and publish APK
+on:
+  push:
+    branches: ['incoming/**']
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify APK and publish only for release branches
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^incoming/(check|release)/([0-9]+)-([0-9]+)/v([0-9]+(\.[0-9]+)+)$ ]]
+          mode=${BASH_REMATCH[1]}
+          version=${BASH_REMATCH[4]}
+          apk="Yuan-RSHB-$version.apk"
+          [[ -f "$apk" && ! -L "$apk" ]]
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          result=$("$tools/apksigner" verify --print-certs "$apk")
+          actual=$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}' <<< "$result")
+          [[ "$actual" == f11919bccd33125f621f278d8676a00d5ea4980dae193080fb6bb5afbbfeb845 ]] || {
+            echo "::error::Unexpected APK signer"
+            exit 1
+          }
+          info=$("$tools/aapt" dump badging "$apk")
+          code=$(sed -n "s/^package: name='local.yuanwidget' versionCode='\([0-9]*\)'.*/\1/p" <<< "$info")
+          [[ "$code" =~ ^[1-9][0-9]*$ ]] && (( code >= 19 )) || exit 1
+          grep -Fq "package: name='local.yuanwidget' versionCode='$code' versionName='$version'" <<< "$info"
+          if grep -q '^application-debuggable' <<< "$info"; then exit 1; fi
+          digest=$(sha256sum "$apk" | cut -d' ' -f1)
+          echo "Verified $apk ($code), SHA-256 $digest"
+          if [[ "$mode" == release ]]; then
+            tag="v$version"
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+            [[ "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)" == "$tag" ]]
+            if [[ "$latest" != "$tag" ]]; then
+              gh release create "$tag" "$apk" --target main --latest \
+                --title "Юань · РСХБ $version" \
+                --notes "Android 8.0+. Установите $apk поверх предыдущей версии. SHA-256 APK — $digest"
+            fi
+            gh api "repos/$GITHUB_REPOSITORY/releases/latest" | jq -e \
+              --arg tag "$tag" --arg name "$apk" --arg digest "sha256:$digest" \
+              '.tag_name==$tag and (.assets|length)==1 and .assets[0].name==$name and .assets[0].digest==$digest'
+          else
+            echo "Test transfer only. No release created."
+          fi
+          # Remove only this run's temporary branch after successful verification.
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
